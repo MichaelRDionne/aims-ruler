@@ -1,0 +1,17 @@
+.local_eval_cache/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.jpg
+*.jpeg
+*.png
+.venv/
+.venv311/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+*.gguf
+*.task

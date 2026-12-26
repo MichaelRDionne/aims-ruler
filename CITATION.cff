@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "aims-ruler"
+authors:
+  - family-names: "Dionne"
+    given-names: "Michael R"
+license: "MIT"
+repository-code: "https://github.com/MichaelRDionne/aims-ruler"
+abstract: "Multi-region video kinematics and high-FPS burst VLM observer for irregular movement (AIMS Items 1-7) with rhythmic-tremor and visibility refusal gates."
