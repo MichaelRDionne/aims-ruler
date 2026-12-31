@@ -63,6 +63,7 @@ class RegionResult:
     peak_frequency_hz: float | None = None
     peak_prominence_ratio: float | None = None
     spectral_entropy: float | None = None
+    effective_tremor_band_hz: tuple[float, float] | None = None
     rhythmic_tremor_flag: bool = False
     note: str | None = None
 
@@ -174,21 +175,42 @@ def _interpolate_gaps(trace: np.ndarray) -> tuple[np.ndarray, float]:
     return arr.copy(), gap_fraction
 
 
-def _fill_cut_segments_for_filter(
-    trace: np.ndarray, cut_indices: Sequence[int], half_width: int = CUT_MASK_HALF_WIDTH
+def _valid_runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    edges = np.flatnonzero(np.diff(np.r_[False, mask, False].astype(np.int8)))
+    return [(int(lo), int(hi)) for lo, hi in zip(edges[::2], edges[1::2])]
+
+
+def _long_gap_mask(
+    raw_trace: np.ndarray, fps: float, max_interp_sec: float = 0.5
 ) -> np.ndarray:
-    """Hold-shift baseline across hard cuts so bandpass filters do not ring."""
-    arr = trace.copy()
-    if arr.size == 0 or not cut_indices:
-        return arr
-    # Split into contiguous shot segments and remove each shot's median before filtering.
-    cuts = sorted({int(c) for c in cut_indices if 0 < int(c) < arr.size})
-    bounds = [0] + cuts + [arr.size]
-    out = np.empty_like(arr)
-    for lo, hi in zip(bounds[:-1], bounds[1:]):
-        seg = arr[lo:hi]
-        out[lo:hi] = seg - np.median(seg)
-    return out
+    """Boolean mask True for frames inside contiguous NaN gaps > max_interp_sec."""
+    arr = np.asarray(raw_trace, dtype=float)
+    mask = np.zeros(arr.size, dtype=bool)
+    for i, j in _valid_runs(~np.isfinite(arr)):
+        if (j - i) > max_interp_sec * fps:
+            mask[max(0, i - 1) : min(arr.size, j + 1)] = True
+    return mask
+
+
+def _clean_filtered_runs(
+    arr: np.ndarray, fps: float, cut_indices: Sequence[int]
+) -> list[tuple[slice, np.ndarray]]:
+    """Zero-center and bandpass each clean contiguous interval independently."""
+    blocked = build_cut_mask(arr.size, cut_indices) | _long_gap_mask(arr, fps)
+    min_run = max(32, int(np.ceil(2.0 * fps)))
+    runs: list[tuple[slice, np.ndarray]] = []
+    for lo, hi in _valid_runs(~blocked):
+        known = np.flatnonzero(np.isfinite(arr[lo:hi]))
+        if not known.size:
+            continue
+        a = lo + int(known[0])
+        b = lo + int(known[-1]) + 1
+        if (b - a) < min_run:
+            continue
+        part, _ = _interpolate_gaps(arr[a:b])
+        part = part - float(np.median(part))
+        runs.append((slice(a, b), _bandpass(part, fps)))
+    return runs
 
 
 def _bandpass(trace: np.ndarray, fps: float) -> np.ndarray:
@@ -203,25 +225,48 @@ def _bandpass(trace: np.ndarray, fps: float) -> np.ndarray:
 
 
 def _compute_spectral_metrics(
-    filtered: np.ndarray, fps: float
-) -> tuple[float, float, float, bool]:
-    """Return (peak_freq_hz, prominence_ratio, spectral_entropy, rhythmic_tremor_flag)."""
+    parts: Sequence[np.ndarray], fps: float
+) -> tuple[float, float, float, bool, tuple[float, float] | None]:
+    """Return (peak_freq_hz, prominence_ratio, spectral_entropy, rhythmic_tremor_flag, effective_band_hz)."""
     nyquist = fps / 2.0
     low, hi = TREMOR_CHECK_BAND_HZ[0], min(TREMOR_CHECK_BAND_HZ[1], nyquist * 0.9)
-    if hi <= low or filtered.size < max(int(fps * 2), 32):
-        return 0.0, 0.0, 1.0, False
+    if hi <= low or not parts:
+        return 0.0, 0.0, 1.0, False, None
 
-    nperseg = min(filtered.size, max(int(fps * 2), 64))
-    freqs, psd = sp_signal.welch(filtered, fs=fps, nperseg=nperseg)
+    effective_band = (round(float(low), 2), round(float(hi), 2))
+    max_len = max(len(p) for p in parts)
+    if max_len < 16:
+        return 0.0, 0.0, 1.0, False, effective_band
+
+    target_nperseg = max(int(round(fps * 2)), 64)
+    eligible = [p for p in parts if len(p) >= target_nperseg]
+    total_len = sum(len(p) for p in parts)
+    if eligible and sum(len(p) for p in eligible) >= 0.5 * total_len:
+        selected = eligible
+        nperseg = target_nperseg
+    else:
+        anchor_len = min(max_len, target_nperseg)
+        floor_len = max(16, int(round(anchor_len * 0.75)))
+        selected = [p for p in parts if len(p) >= floor_len]
+        nperseg = min(target_nperseg, min(len(p) for p in selected))
+
+    powers = []
+    weights = []
+    freqs = None
+    for part in selected:
+        freqs, p_seg = sp_signal.welch(part, fs=fps, nperseg=nperseg)
+        powers.append(p_seg)
+        weights.append(float(len(part)))
+    psd = np.average(powers, axis=0, weights=weights)
     in_band = (freqs >= low) & (freqs <= hi)
     if int(in_band.sum()) < 4:
-        return 0.0, 0.0, 1.0, False
+        return 0.0, 0.0, 1.0, False, effective_band
 
     band_freqs = freqs[in_band]
     band_psd = psd[in_band]
     total_power = float(np.sum(band_psd))
     if total_power <= 1e-24:
-        return 0.0, 0.0, 1.0, False
+        return 0.0, 0.0, 1.0, False, effective_band
 
     p = band_psd / total_power
     entropy = float(-np.sum(p * np.log(p + 1e-24)) / np.log(len(p)))
@@ -249,7 +294,7 @@ def _compute_spectral_metrics(
         and prominence >= TREMOR_MIN_PROMINENCE
         and entropy < TREMOR_MAX_ENTROPY
     )
-    return round(peak_freq, 2), round(prominence, 2), round(entropy, 3), tremor_flag
+    return round(peak_freq, 2), round(prominence, 2), round(entropy, 3), tremor_flag, effective_band
 
 
 def _count_bursts(magnitude: np.ndarray, valid_mask: np.ndarray, fps: float) -> float:
@@ -261,13 +306,15 @@ def _count_bursts(magnitude: np.ndarray, valid_mask: np.ndarray, fps: float) -> 
     mad = float(np.median(np.abs(vals - med))) * 1.4826
     thresh = max(med + BURST_MAD_SIGMA * mad, BURST_ABS_FLOOR)
 
-    masked_mag = np.where(valid_mask, magnitude, 0.0)
     min_dist = max(1, int(round(BURST_REFRACTORY_SEC * fps)))
-    peaks, _ = sp_signal.find_peaks(masked_mag, height=thresh, distance=min_dist)
+    count = sum(
+        len(sp_signal.find_peaks(magnitude[lo:hi], height=thresh, distance=min_dist)[0])
+        for lo, hi in _valid_runs(valid_mask)
+    )
     valid_seconds = float(valid_mask.sum()) / fps
     if valid_seconds <= 0:
         return 0.0
-    return float(len(peaks) * (60.0 / valid_seconds))
+    return float(count * (60.0 / valid_seconds))
 
 
 def sanitize_and_analyze_region(
@@ -282,11 +329,17 @@ def sanitize_and_analyze_region(
     zero_energy = np.zeros(arr.size, dtype=float)
 
     if arr.size == 0 or np.isnan(arr).all():
+        empty_reason = (
+            "unsupported by standard 52-blendshape FaceLandmarker (no tongueOut channel); "
+            "requires direct open-mouth exam"
+            if region == "item_4_tongue_proxy"
+            else "region not detected in active frames"
+        )
         return (
             RegionResult(
                 region=region,
                 status="not_visible",
-                reason="region not detected in active frames",
+                reason=empty_reason,
                 tracked_fraction=0.0,
                 note=note,
             ),
@@ -324,29 +377,28 @@ def sanitize_and_analyze_region(
             zero_energy,
         )
 
-    # Zero-center each shot independently before filtering so hard cuts do not
-    # induce step discontinuities or bandpass ringing.
-    cut_free = _fill_cut_segments_for_filter(filled, cut_indices)
-    filtered = _bandpass(cut_free, fps)
-
-    cut_mask = build_cut_mask(arr.size, cut_indices)
-    valid_mask = ~cut_mask
-    if int(valid_mask.sum()) < max(10, int(fps * 2)):
+    # Filter, differentiate, and run Welch PSD strictly inside each clean run
+    # across both scene cuts and >0.5s contiguous NaN dropouts.
+    runs = _clean_filtered_runs(arr, fps, cut_indices)
+    if not runs:
         return (
             RegionResult(
                 region=region,
                 status="insufficient",
-                reason="too few uncontaminated frames after masking scene cuts",
+                reason="no continuous two-second interval after masking scene cuts and long dropouts",
                 tracked_fraction=tracked_fraction,
                 note=note,
             ),
             zero_energy,
         )
 
-    vel = np.abs(np.gradient(filtered) * fps)
-    vel[cut_mask] = 0.0
-    amp = np.abs(filtered)
-    amp[cut_mask] = 0.0
+    valid_mask = np.zeros(arr.size, dtype=bool)
+    amp = np.zeros(arr.size, dtype=float)
+    vel = np.zeros(arr.size, dtype=float)
+    for sl, part in runs:
+        valid_mask[sl] = True
+        amp[sl] = np.abs(part)
+        vel[sl] = np.abs(np.gradient(part) * fps)
 
     # Combine amplitude excursion and velocity on clean frames.
     rms_vel = float(np.sqrt(np.mean(vel[valid_mask] ** 2)))
@@ -356,8 +408,8 @@ def sanitize_and_analyze_region(
     # Composite activity index: smooth, scale-consistent, strictly non-negative.
     activity = float(0.65 * rms_vel + 3.5 * p95_exc)
 
-    peak_freq, prominence, entropy, tremor_flag = _compute_spectral_metrics(
-        filtered, fps
+    peak_freq, prominence, entropy, tremor_flag, effective_band = _compute_spectral_metrics(
+        [part for _, part in runs], fps
     )
 
     energy = np.where(valid_mask, 0.65 * vel + 3.5 * amp, 0.0)
@@ -373,6 +425,7 @@ def sanitize_and_analyze_region(
             peak_frequency_hz=peak_freq,
             peak_prominence_ratio=prominence,
             spectral_entropy=entropy,
+            effective_tremor_band_hz=effective_band,
             rhythmic_tremor_flag=tremor_flag,
             note=note,
         ),
@@ -449,7 +502,7 @@ def select_peak_windows(
                 dominant_regions=dom,
             )
         )
-        lo = max(0, best_idx - win_len)
+        lo = max(0, best_idx - win_len + 1)
         hi = min(work.size, best_idx + win_len)
         work[lo:hi] = -1.0
 
@@ -562,14 +615,39 @@ def analyze_clip_traces(
 
 
 def compare_kinematic_profiles(
-    baseline: ClipAnalysis, followup: ClipAnalysis
+    baseline: ClipAnalysis,
+    followup: ClipAnalysis,
+    min_shared_regions: int = 3,
+    active_floor: float = 0.01,
+    baseline_face_roi_fraction: float | None = None,
+    followup_face_roi_fraction: float | None = None,
 ) -> dict:
-    """Compare baseline vs follow-up movement kinematics over shared visible regions."""
+    """Compare baseline vs follow-up movement kinematics over shared visible regions.
+
+    Uses equal-weighted averaging across active shared regions so large-scale
+    limb metrics cannot drown out smaller-scale orofacial blendshape metrics.
+    Refuses comparison when fewer than ``min_shared_regions`` overlap.
+    """
     if not baseline.ok:
         return {"ok": False, "refusal_reason": f"baseline refused: {baseline.refusal_reason}"}
     if not followup.ok:
         return {"ok": False, "refusal_reason": f"followup refused: {followup.refusal_reason}"}
 
+    if (
+        not (np.isfinite(baseline.fps) and np.isfinite(followup.fps))
+        or baseline.fps <= 0.0
+        or followup.fps <= 0.0
+        or abs(baseline.fps - followup.fps) / max(baseline.fps, followup.fps) > 0.02
+    ):
+        return {
+            "ok": False,
+            "refusal_reason": (
+                f"frame rate mismatch ({baseline.fps:.2f} vs {followup.fps:.2f} fps); "
+                "use clips with matching nominal frame rates"
+            ),
+        }
+
+    floor = max(float(active_floor), 1e-6)
     shared = [
         r for r in AIMS_REGIONS
         if baseline.regions.get(r) and baseline.regions[r].status == "ok"
@@ -580,36 +658,81 @@ def compare_kinematic_profiles(
             "ok": False,
             "refusal_reason": "zero mutually visible AIMS regions between baseline and followup",
         }
+    if len(shared) < min_shared_regions:
+        return {
+            "ok": False,
+            "refusal_reason": (
+                f"insufficient anatomical overlap: only {len(shared)}/7 shared visible "
+                f"regions (need >= {min_shared_regions})"
+            ),
+            "shared_regions": shared,
+            "dropped_regions": [r for r in AIMS_REGIONS if r not in shared],
+        }
 
     per_region: dict[str, dict] = {}
     base_sum = 0.0
     post_sum = 0.0
+    active_log_ratios: list[float] = []
     for r in shared:
         b = baseline.regions[r]
         f = followup.regions[r]
-        b_val = float(b.activity_index or 0.0)
-        f_val = float(f.activity_index or 0.0)
-        pct = ((f_val - b_val) / b_val * 100.0) if b_val > 1e-6 else 0.0
+        b_val = max(0.0, float(b.activity_index or 0.0))
+        f_val = max(0.0, float(f.activity_index or 0.0))
+        quiescent = max(b_val, f_val) < floor
+        if quiescent:
+            pct = 0.0
+        else:
+            denom = max(b_val, floor)
+            pct = (f_val - b_val) / denom * 100.0
+            active_log_ratios.append(float(np.log((f_val + floor) / (b_val + floor))))
         base_sum += b_val
         post_sum += f_val
         per_region[r] = {
             "baseline_activity": round(b_val, 4),
             "followup_activity": round(f_val, 4),
             "delta_pct": round(pct, 1),
+            "quiescent": quiescent,
             "baseline_burst_per_min": b.burst_rate_per_min,
             "followup_burst_per_min": f.burst_rate_per_min,
             "tremor_flag_baseline": b.rhythmic_tremor_flag,
             "tremor_flag_followup": f.rhythmic_tremor_flag,
         }
 
-    composite_pct = ((post_sum - base_sum) / base_sum * 100.0) if base_sum > 1e-6 else 0.0
-    return {
+    raw_sum_pct = ((post_sum - base_sum) / base_sum * 100.0) if base_sum > 0.0 else None
+    composite_pct = (
+        float((np.exp(np.mean(active_log_ratios)) - 1.0) * 100.0)
+        if active_log_ratios
+        else 0.0
+    )
+    result: dict = {
         "ok": True,
         "refusal_reason": None,
         "shared_regions": shared,
+        "active_shared_regions": [r for r in shared if not per_region[r]["quiescent"]],
         "dropped_regions": [r for r in AIMS_REGIONS if r not in shared],
         "baseline_composite_activity": round(base_sum, 4),
         "followup_composite_activity": round(post_sum, 4),
         "composite_delta_pct": round(composite_pct, 1),
+        "raw_sum_delta_pct": None if raw_sum_pct is None else round(raw_sum_pct, 1),
+        "composite_method": "damped geometric mean over active shared regions",
         "per_region": per_region,
     }
+    if baseline_face_roi_fraction is not None and followup_face_roi_fraction is not None:
+        b_roi = round(float(baseline_face_roi_fraction), 3)
+        f_roi = round(float(followup_face_roi_fraction), 3)
+        result["baseline_face_roi_fraction"] = b_roi
+        result["followup_face_roi_fraction"] = f_roi
+        facial_regions = {
+            "item_1_facial_expression",
+            "item_2_lips_perioral",
+            "item_3_jaw",
+            "item_4_tongue_proxy",
+        }
+        if abs(f_roi - b_roi) > 0.30 and any(r in facial_regions for r in shared):
+            result["tracking_mode_warning"] = (
+                "face ROI fallback share differed by >30 percentage points between "
+                "baseline and followup; facial delta may partly reflect detector-mode differences"
+            )
+        else:
+            result["tracking_mode_warning"] = None
+    return result

@@ -17,12 +17,15 @@ for off-camera anatomy.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unicodedata
 import urllib.request
 from pathlib import Path
 from typing import Sequence
@@ -53,6 +56,74 @@ REQUIRED_KEYS = (
     "region_observations",
     "voluntary_movement_confounds",
     "differential_considerations",
+)
+
+# Fail-closed clinical-media airlock.
+#
+# Only the local boot/Data/home devices and volumes explicitly allowlisted via
+# AIMS_RULER_PUBLIC_VOLUMES (os.pathsep-separated /Volumes names or absolute mount paths)
+# are permitted for cloud egress. Any other mounted device, unallowlisted /Volumes/* path,
+# disk-image container, or FFmpeg/OpenCV protocol URI is refused fail-closed.
+_VOLUMES_ROOT = "/Volumes"
+_PROTECTED_ARCHIVE_SUFFIXES = (
+    ".sparsebundle", ".sparseimage", ".dmg", ".hc", ".tc", ".img", ".iso"
+)
+_BLOCKED_PLAYLIST_SUFFIXES = (".ffconcat", ".m3u", ".m3u8", ".pls", ".asx")
+_URLISH_PREFIX_RE = re.compile(
+    r"^(?:subfile,|(?:file|concat|cache|async|crypto|data|fd|pipe|https?|rtsp|rtmp|smb|sftp|ftp|udp|tcp|tls|mms|mmsh|mmst|gopher|rist|srt):)",
+    re.IGNORECASE,
+)
+
+
+def _stat_dev(path: str | os.PathLike[str]) -> int | None:
+    try:
+        return os.stat(path).st_dev
+    except OSError:
+        return None
+
+
+def _allowed_volume_names() -> set[str]:
+    raw = os.environ.get("AIMS_RULER_PUBLIC_VOLUMES", "")
+    names: set[str] = set()
+    for item in raw.split(os.pathsep):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("/"):
+            vol_name = _volume_name_under_root(Path(cleaned))
+            if vol_name is None:
+                continue
+            cleaned = vol_name
+        names.add(unicodedata.normalize("NFKC", cleaned).casefold())
+    return names
+
+
+def _volume_name_under_root(path_obj: Path) -> str | None:
+    if not path_obj.is_absolute():
+        return None
+    norm_parts = [unicodedata.normalize("NFKC", part).casefold() for part in path_obj.parts]
+    root_name = _VOLUMES_ROOT.strip("/").casefold()
+    if len(norm_parts) >= 3 and norm_parts[1] == root_name:
+        return path_obj.parts[2]
+    # macOS APFS Data-volume firmlink alias: /System/Volumes/Data/Volumes/<vol>
+    if len(norm_parts) >= 6 and norm_parts[1:5] == ["system", "volumes", "data", root_name]:
+        return path_obj.parts[5]
+    return None
+
+
+def _is_boot_root_symlink(vol_name: str) -> bool:
+    vol_entry = Path(_VOLUMES_ROOT) / vol_name
+    try:
+        return vol_entry.is_symlink() and vol_entry.resolve(strict=False) == Path("/")
+    except (OSError, RuntimeError):
+        return False
+_TEMPLATE_MARKERS = (
+    "<choose one:",
+    "<specific visual finding",
+    "<external protrusion",
+    "<concrete speech",
+    "<phenomenology-based",
+    "<1-2 sentences",
 )
 
 
@@ -95,10 +166,9 @@ def build_observer_prompt(analysis: ClipAnalysis) -> str:
         "burst_windows": [w.to_dict() for w in analysis.peak_windows],
     }
     return (
-        "You are assisting a psychiatric clinician reviewing standardized movement-exam "
-        "video burst grids (6x4 timestamped contact sheets sampled across peak motion windows). "
-        "DO NOT diagnose tardive dyskinesia as a standalone fact. Describe ONLY observable "
-        "phenomenology and voluntary/exam confounds.\n\n"
+        "Nonclinical movement-research video review of timestamped 6x4 burst contact sheets. "
+        "DO NOT diagnose tardive dyskinesia or provide medical advice. Describe ONLY "
+        "observable movement phenomenology and voluntary/exam confounds.\n\n"
         f"Stage-1 deterministic kinematics JSON:\n{json.dumps(summary, indent=2)}\n\n"
         "Respond with STRICT JSON ONLY (no prose outside JSON). Replace every angle-bracket "
         "instruction with concrete visual findings from the attached image grid (do NOT echo "
@@ -122,24 +192,189 @@ def build_observer_prompt(analysis: ClipAnalysis) -> str:
     )
 
 
+def _trusted_egress_devs() -> set[int]:
+    """Devices cloud egress may read from; every other mount device is refused."""
+    roots = ("/", "/System/Volumes/Data", "/tmp", "/var/tmp", os.path.expanduser("~"))
+    devs = {d for d in map(_stat_dev, roots) if d is not None}
+    allowed = _allowed_volume_names()
+    mounts: list[Path] = []
+    try:
+        for entry in Path(_VOLUMES_ROOT).iterdir():
+            norm_name = unicodedata.normalize("NFKC", entry.name).casefold()
+            if norm_name in allowed:
+                mounts.append(entry)
+    except OSError:
+        pass
+    for item in os.environ.get("AIMS_RULER_PUBLIC_VOLUMES", "").split(os.pathsep):
+        cleaned = item.strip()
+        if cleaned.startswith("/"):
+            mounts.append(Path(cleaned))
+    for mount in mounts:
+        if os.path.ismount(mount) and (dev := _stat_dev(mount)) is not None:
+            devs.add(dev)
+    return devs
+
+
+def _normalize_media_paths(
+    paths: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+) -> list[str]:
+    if isinstance(paths, (str, os.PathLike)):
+        return [os.fspath(paths)]
+    out: list[str] = []
+    for item in paths:
+        if not isinstance(item, (str, os.PathLike)):
+            raise TypeError(f"media path must be str or PathLike, got {type(item).__name__}")
+        out.append(os.fspath(item))
+    return out
+
+
+def _is_placeholder_text(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    low = s.lower()
+    if any(marker in low for marker in _TEMPLATE_MARKERS):
+        return True
+    return len(s) >= 8 and s.startswith("<") and s.endswith(">")
+
+
+def _contains_template_placeholders(obj: dict) -> bool:
+    if _is_placeholder_text(obj.get("exam_context")) or _is_placeholder_text(obj.get("summary")):
+        return True
+    reg_obs = obj.get("region_observations")
+    if isinstance(reg_obs, dict) and any(_is_placeholder_text(v) for v in reg_obs.values()):
+        return True
+    for list_key in ("voluntary_movement_confounds", "differential_considerations"):
+        items = obj.get(list_key)
+        if isinstance(items, list) and any(_is_placeholder_text(v) for v in items):
+            return True
+    return False
+
+
+def assert_cloud_egress_safe(*paths: str | os.PathLike[str]) -> None:
+    """Block cloud VLM egress for untrusted mount devices, /Volumes paths, containers, or URIs."""
+    if not paths:
+        raise RuntimeError("PHI cloud-egress airlock blocked: source_paths required for gemini.")
+    trusted_devs = _trusted_egress_devs()
+    allowed_volumes = _allowed_volume_names()
+    for raw in paths:
+        try:
+            raw_str = os.fspath(raw)
+        except (TypeError, ValueError):
+            raise RuntimeError("PHI cloud-egress airlock blocked: invalid media path type.") from None
+        if not isinstance(raw_str, str):
+            raise RuntimeError("PHI cloud-egress airlock blocked: media path must be str.")
+        if "\x00" in raw_str:
+            raise RuntimeError("PHI cloud-egress airlock blocked: NUL byte in media path.")
+        if not raw_str or not raw_str.strip():
+            raise RuntimeError("PHI cloud-egress airlock blocked: empty media path.")
+        stripped_raw = raw_str.strip()
+        if "://" in stripped_raw or _URLISH_PREFIX_RE.match(stripped_raw):
+            raise RuntimeError(
+                f"PHI cloud-egress airlock blocked '{raw}': URL/protocol-style media "
+                "paths are not allowed; pass a plain filesystem path."
+            )
+        p = Path(raw_str).expanduser()
+        abs_p = p if p.is_absolute() else (Path.cwd() / p)
+        try:
+            resolved_p = abs_p.resolve(strict=False)
+        except (OSError, RuntimeError):
+            raise RuntimeError(
+                f"PHI cloud-egress airlock blocked '{raw}': path could not be safely resolved."
+            ) from None
+
+        for cand in (p, abs_p, resolved_p):
+            for part in cand.parts:
+                norm_part = unicodedata.normalize("NFKC", part).casefold()
+                if norm_part.endswith(_PROTECTED_ARCHIVE_SUFFIXES):
+                    raise RuntimeError(
+                        f"PHI cloud-egress airlock blocked '{raw}': disk-image container "
+                        f"'{part}' cannot be sent to a non-BAA cloud VLM. Use --vlm "
+                        "local-qwen3-vl or --vlm local-qwen4-moe instead."
+                    )
+                if norm_part.endswith(_BLOCKED_PLAYLIST_SUFFIXES):
+                    raise RuntimeError(
+                        f"PHI cloud-egress airlock blocked '{raw}': playlist/reference container "
+                        f"'{part}' cannot be sent to a non-BAA cloud VLM."
+                    )
+
+        resolved_vol = _volume_name_under_root(resolved_p)
+        if (
+            resolved_vol is not None
+            and unicodedata.normalize("NFKC", resolved_vol).casefold() not in allowed_volumes
+        ):
+            raise RuntimeError(
+                f"PHI cloud-egress airlock blocked '{raw}': mounted volume "
+                f"'{resolved_vol}' is treated as protected clinical media and cannot "
+                "be sent to a non-BAA cloud VLM. Use --vlm local-qwen3-vl or "
+                "--vlm local-qwen4-moe instead, or add the volume name to "
+                "AIMS_RULER_PUBLIC_VOLUMES if it holds only public, non-PHI media."
+            )
+
+        abs_vol = _volume_name_under_root(abs_p)
+        if (
+            abs_vol is not None
+            and unicodedata.normalize("NFKC", abs_vol).casefold() not in allowed_volumes
+            and not _is_boot_root_symlink(abs_vol)
+        ):
+            raise RuntimeError(
+                f"PHI cloud-egress airlock blocked '{raw}': mounted volume "
+                f"'{abs_vol}' is treated as protected clinical media and cannot "
+                "be sent to a non-BAA cloud VLM. Use --vlm local-qwen3-vl or "
+                "--vlm local-qwen4-moe instead, or add the volume name to "
+                "AIMS_RULER_PUBLIC_VOLUMES if it holds only public, non-PHI media."
+            )
+
+        for cand in (abs_p, resolved_p):
+            probe = cand
+            while not os.path.exists(probe) and probe != probe.parent:
+                probe = probe.parent
+            try:
+                probe_devs = {probe.stat().st_dev}
+                if probe.is_symlink():
+                    probe_devs.add(probe.lstat().st_dev)
+            except OSError:
+                raise RuntimeError(
+                    f"PHI cloud-egress airlock blocked '{raw}': could not verify mount device."
+                ) from None
+            if not probe_devs.issubset(trusted_devs):
+                raise RuntimeError(
+                    f"PHI cloud-egress airlock blocked '{raw}': resides on protected PHI volume "
+                    "(not the boot volume or an allowlisted public volume)."
+                )
+
+
 def _extract_json_object(raw_text: str) -> dict:
+    """Extract the right-most valid non-template JSON object (preferring REQUIRED_KEYS)."""
     text = raw_text.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
     try:
         obj = json.loads(text)
-        if isinstance(obj, dict):
+        if isinstance(obj, dict) and not _contains_template_placeholders(obj):
             return obj
     except json.JSONDecodeError:
         pass
-    m = re.search(r"\{.*\}", text, flags=re.S)
-    if not m:
-        raise ValueError(f"VLM output did not contain a JSON object: {text[:240]}")
-    obj = json.loads(m.group(0))
-    if not isinstance(obj, dict):
-        raise ValueError("Parsed VLM JSON is not an object")
-    return obj
+
+    decoder = json.JSONDecoder()
+    fallback: dict | None = None
+    pos = text.rfind("{")
+    while pos != -1:
+        try:
+            obj, _ = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict) and not _contains_template_placeholders(obj):
+                if all(k in obj for k in REQUIRED_KEYS):
+                    return obj
+                if fallback is None:
+                    fallback = obj
+        except json.JSONDecodeError:
+            pass
+        pos = text.rfind("{", 0, pos)
+
+    if fallback is not None:
+        return fallback
+    raise ValueError(f"VLM output did not contain a valid non-template JSON object: {text[:240]}")
 
 
 def validate_vlm_output(raw_text: str, analysis: ClipAnalysis) -> dict:
@@ -148,8 +383,15 @@ def validate_vlm_output(raw_text: str, analysis: ClipAnalysis) -> dict:
     for k in REQUIRED_KEYS:
         if k not in parsed:
             raise ValueError(f"VLM output missing required key: {k}")
+    if _contains_template_placeholders(parsed):
+        raise ValueError("VLM output echoed unreplaced prompt template placeholders")
+    if not isinstance(parsed["exam_context"], str) or not parsed["exam_context"].strip():
+        raise ValueError("exam_context must be a non-empty string")
     if not isinstance(parsed["region_observations"], dict):
         raise ValueError("region_observations must be a dict")
+    for list_key in ("voluntary_movement_confounds", "differential_considerations"):
+        if not isinstance(parsed[list_key], list):
+            raise ValueError(f"{list_key} must be a list")
 
     locked_regions: dict[str, str] = {}
     for reg in AIMS_REGIONS:
@@ -175,20 +417,22 @@ def _run_gemini(prompt: str, image_paths: Sequence[str], timeout_s: int = 90) ->
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
+    req.add_unredirected_header("x-goog-api-key", key)
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     candidates = data.get("candidates", [])
     if not candidates:
         raise RuntimeError("Gemini returned no candidates")
-    text_parts = [
-        p.get("text", "") for p in candidates[0].get("content", {}).get("parts", [])
-    ]
+    raw_parts = candidates[0].get("content", {}).get("parts", [])
+    text_parts = [p.get("text", "") for p in raw_parts if not p.get("thought")]
+    if not text_parts:
+        text_parts = [p.get("text", "") for p in raw_parts]
     return "\n".join(text_parts).strip()
 
 
@@ -197,13 +441,19 @@ def _download_hf_file(repo: str, filename: str, dest: Path) -> Path:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
-    part = dest.with_suffix(dest.suffix + ".part")
+    fd, part_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".part")
+    os.close(fd)
     print(f"Downloading {repo}/{filename} -> {dest}", file=sys.stderr)
-    subprocess.run(
-        ["curl", "-fL", "--retry", "3", "-o", str(part), url],
-        check=True,
-    )
-    part.rename(dest)
+    try:
+        subprocess.run(
+            ["curl", "-fL", "--retry", "3", "-o", part_name, url],
+            check=True,
+        )
+        os.replace(part_name, dest)
+    except BaseException:
+        if os.path.exists(part_name):
+            os.unlink(part_name)
+        raise
     return dest
 
 
@@ -227,34 +477,94 @@ def _run_llama_mtmd(
     if not cli:
         raise RuntimeError("llama-mtmd-cli not found on PATH (brew install llama.cpp).")
     model_path, mmproj_path = _resolve_local_preset(preset_name)
-    cmd = [
-        cli,
-        "-m", str(model_path),
-        "--mmproj", str(mmproj_path),
-        "-ngl", "99",
-        "-c", "8192",
-        "--temp", "0.1",
-        "-n", "900",
-        "--image", ",".join(str(p) for p in image_paths),
-        "-p", prompt,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    with contextlib.ExitStack() as stack:
+        cli_image_paths: list[str] = []
+        if any("," in str(p) for p in image_paths):
+            tmp_base: str | None = None
+            first_parent = Path(image_paths[0]).resolve().parent
+            if (
+                "," not in str(first_parent)
+                and os.path.isdir(first_parent)
+                and os.access(first_parent, os.W_OK)
+            ):
+                tmp_base = str(first_parent)
+            elif "," in tempfile.gettempdir():
+                for fallback in ("/tmp", "/var/tmp"):
+                    if os.path.isdir(fallback) and os.access(fallback, os.W_OK):
+                        tmp_base = fallback
+                        break
+            stage_dir = Path(
+                stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="aims_mtmd_", dir=tmp_base)
+                )
+            )
+            if "," in str(stage_dir):
+                raise RuntimeError(
+                    "Cannot stage images for llama-mtmd-cli: temp directory path contains ','."
+                )
+            for idx, p in enumerate(image_paths):
+                orig = Path(p)
+                src = orig.resolve()
+                raw_suffix = orig.suffix or src.suffix
+                safe_suffix = raw_suffix.split(",", 1)[0] if "," in raw_suffix else raw_suffix
+                staged = stage_dir / f"sheet_{idx}{'' if safe_suffix == '.' else safe_suffix}"
+                try:
+                    staged.symlink_to(src)
+                except OSError:
+                    if src.stat().st_dev != stage_dir.stat().st_dev:
+                        raise RuntimeError(
+                            "Cannot stage comma-containing image path across devices without "
+                            "symlink support (refusing to copy pixels off source volume)."
+                        ) from None
+                    shutil.copy2(src, staged)
+                cli_image_paths.append(str(staged))
+        else:
+            cli_image_paths = [str(p) for p in image_paths]
+        cmd = [
+            cli,
+            "-m", str(model_path),
+            "--mmproj", str(mmproj_path),
+            "-ngl", "99",
+            "-c", "8192",
+            "--temp", "0.1",
+            "-n", "900",
+            "--image", ",".join(cli_image_paths),
+            "-p", prompt,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"llama-mtmd-cli failed ({res.returncode}): {res.stderr[-500:]}")
-    return res.stdout.strip()
+    out = res.stdout.strip()
+    idx = out.rfind(prompt)
+    if idx != -1:
+        out = out[idx + len(prompt) :].strip()
+    else:
+        anchor = 'For any region listed in not_visible_regions, you MUST write "not_visible".'
+        a_idx = out.rfind(anchor)
+        if a_idx != -1:
+            out = out[a_idx + len(anchor) :].strip()
+    return out
 
 
 def run_vlm_observer(
     backend: str,
     analysis: ClipAnalysis,
     image_paths: Sequence[str],
+    source_paths: Sequence[str] = (),
 ) -> dict:
     """Run the selected Stage-2 VLM observer and return validated JSON."""
+    image_paths = _normalize_media_paths(image_paths)
     if not image_paths:
         return {"ok": False, "backend": backend, "error": "no burst contact sheets supplied"}
 
     prompt = build_observer_prompt(analysis)
     if backend == "gemini":
+        src_list = _normalize_media_paths(source_paths)
+        if not src_list:
+            raise RuntimeError(
+                "PHI cloud-egress airlock blocked: gemini requires explicit source_paths provenance."
+            )
+        assert_cloud_egress_safe(*src_list, *image_paths)
         raw = _run_gemini(prompt, image_paths)
         validated = validate_vlm_output(raw, analysis)
         return {"ok": True, "backend": f"gemini ({GEMINI_MODEL})", "observation": validated}

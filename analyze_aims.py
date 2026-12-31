@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Analyze a movement-exam video clip across AIMS Items 1-7.
 
-Stage 1 runs full-FPS MediaPipe kinematics (Face blendshapes + Hand + Pose)
+Stage 1 runs full-FPS MediaPipe kinematics (Face blendshapes + Pose)
 with hard-cut masking, rhythmic-tremor separation, and off-camera visibility
 gates. Stage 2 optionally feeds high-FPS peak-burst contact sheets to a cloud
 or local VLM observer.
@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 
 from aims_ruler.kinematics import analyze_clip_traces
-from aims_ruler.vlm import run_vlm_observer
+from aims_ruler.vlm import assert_cloud_egress_safe, run_vlm_observer
 
 
 def main() -> int:
@@ -36,6 +36,13 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="emit JSON instead of prose")
     args = ap.parse_args()
 
+    if args.vlm == "gemini":
+        try:
+            assert_cloud_egress_safe(args.video)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     try:
         from aims_ruler.extract import extract_clip_traces, render_burst_contact_sheet
     except Exception as exc:
@@ -49,18 +56,29 @@ def main() -> int:
         cut_indices=ext.cut_indices,
     )
     payload = analysis.to_dict()
+    payload["face_roi_fraction"] = round(ext.face_roi_fraction, 3)
 
-    if analysis.ok and args.vlm != "none" and analysis.peak_windows:
-        with tempfile.TemporaryDirectory(prefix="aims_burst_") as tmpdir:
-            sheets = []
-            for idx, win in enumerate(analysis.peak_windows):
-                sheet_path = str(Path(tmpdir) / f"burst_{idx}.jpg")
-                sheets.append(
-                    render_burst_contact_sheet(
-                        args.video, win.start_s, win.end_s, sheet_path
+    if analysis.ok and args.vlm != "none":
+        if analysis.peak_windows:
+            with tempfile.TemporaryDirectory(prefix="aims_burst_") as tmpdir:
+                sheets = []
+                for idx, win in enumerate(analysis.peak_windows):
+                    sheet_path = str(Path(tmpdir) / f"burst_{idx}.jpg")
+                    sheets.append(
+                        render_burst_contact_sheet(
+                            args.video, win.start_s, win.end_s, sheet_path
+                        )
                     )
+                payload["vlm_observer"] = run_vlm_observer(
+                    args.vlm, analysis, sheets, source_paths=(args.video,)
                 )
-            payload["vlm_observer"] = run_vlm_observer(args.vlm, analysis, sheets)
+        else:
+            payload["vlm_observer"] = {
+                "ok": False,
+                "backend": args.vlm,
+                "skipped": True,
+                "reason": "no supra-baseline burst windows detected",
+            }
 
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -72,7 +90,7 @@ def main() -> int:
 
     print(
         f"active duration: {analysis.active_duration_s:.1f}s @ {analysis.fps:.1f} fps "
-        f"(scene cuts masked: {len(analysis.cut_indices)})"
+        f"(scene cuts masked: {len(analysis.cut_indices)}, face ROI: {ext.face_roi_fraction:.0%})"
     )
     for reg, r in analysis.regions.items():
         if r.status == "ok":
