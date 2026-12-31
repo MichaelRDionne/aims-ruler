@@ -8,7 +8,8 @@ or local VLM observer.
 
 Usage:
     python analyze_aims.py clip.mp4
-    python analyze_aims.py clip.mp4 --vlm gemini --json
+    python analyze_aims.py clip.mp4 --vlm gemini --attest-public-non-phi --json
+    python analyze_aims.py clip.mp4 --vlm openai --attest-public-non-phi --json
     python analyze_aims.py clip.mp4 --vlm local-qwen3-vl
 """
 
@@ -21,7 +22,11 @@ import tempfile
 from pathlib import Path
 
 from aims_ruler.kinematics import analyze_clip_traces
-from aims_ruler.vlm import assert_cloud_egress_safe, run_vlm_observer
+from aims_ruler.vlm import (
+    assert_cloud_egress_safe,
+    assert_public_dir_and_attestation,
+    run_vlm_observer,
+)
 
 
 def main() -> int:
@@ -29,16 +34,25 @@ def main() -> int:
     ap.add_argument("video", help="path to video clip (mp4/mov/webm)")
     ap.add_argument(
         "--vlm",
-        choices=("none", "gemini", "local-qwen3-vl", "local-qwen4-moe"),
+        choices=("none", "gemini", "openai", "local-qwen3-vl", "local-qwen4-moe"),
         default="none",
         help="optional Stage-2 VLM burst observer",
+    )
+    ap.add_argument(
+        "--attest-public-non-phi",
+        action="store_true",
+        help="attest that input clip is public, non-PHI research media (required for cloud VLMs)",
     )
     ap.add_argument("--json", action="store_true", help="emit JSON instead of prose")
     args = ap.parse_args()
 
-    if args.vlm == "gemini":
+    if args.vlm in ("gemini", "openai"):
         try:
             assert_cloud_egress_safe(args.video)
+            assert_public_dir_and_attestation(
+                args.video,
+                attested_public_non_phi=args.attest_public_non_phi,
+            )
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -70,7 +84,11 @@ def main() -> int:
                         )
                     )
                 payload["vlm_observer"] = run_vlm_observer(
-                    args.vlm, analysis, sheets, source_paths=(args.video,)
+                    args.vlm,
+                    analysis,
+                    sheets,
+                    source_paths=(args.video,),
+                    attested_public_non_phi=args.attest_public_non_phi,
                 )
         else:
             payload["vlm_observer"] = {

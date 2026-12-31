@@ -1,12 +1,18 @@
 """Stage-2 VLM observer for high-FPS peak-burst contact sheets.
 
-Supports three backends:
-  - ``gemini``: Cloud frontier VLM (``models/gemini-4-neon``) via GEMINI_API_KEY
-    or macOS Keychain item ``gemini-api``. Public/non-PHI clips only.
+Supports four backends:
+  - ``gemini``: Cloud VLM (default ``gemini-2.5-pro``, override via
+    ``AIMS_RULER_GEMINI_MODEL``) via ``GEMINI_API_KEY`` or macOS Keychain item
+    ``gemini-api``. Public/non-PHI clips only (requires
+    ``AIMS_RULER_PUBLIC_DIRS`` + ``--attest-public-non-phi``).
+  - ``openai``: Cloud VLM (default ``gpt-4.1``, override via
+    ``AIMS_RULER_OPENAI_MODEL``) via ``OPENAI_API_KEY``. Public/non-PHI clips
+    only (requires ``AIMS_RULER_PUBLIC_DIRS`` + ``--attest-public-non-phi``).
   - ``local-qwen3-vl``: 100% offline ``unsloth/Qwen3-VL-8B-Instruct-GGUF``
     (UD-Q4_K_XL + mmproj-BF16, ~6.3 GB) via Homebrew ``llama-mtmd-cli``.
-  - ``local-qwen4-moe``: 100% offline ``unsloth/Qwen4-35B-A3B-GGUF``
-    (UD-Q4_K_M + mmproj-BF16, ~36 GB, 3B active MoE) via ``llama-mtmd-cli``.
+  - ``local-qwen4-moe``: Optional, unbenchmarked offline preset for
+    ``unsloth/Qwen4-35B-A3B-GGUF`` (UD-Q4_K_M + mmproj-BF16, ~36 GB, 3B active
+    MoE) via ``llama-mtmd-cli``.
 
 Every response passes through ``validate_vlm_output()``, which strips markdown
 fences, enforces JSON schema keys, attaches a non-diagnostic disclaimer, and
@@ -33,7 +39,8 @@ from typing import Sequence
 from aims_ruler.kinematics import AIMS_REGIONS, ClipAnalysis
 
 MODEL_CACHE_DIR = Path.home() / ".cache" / "aims-ruler" / "models"
-GEMINI_MODEL = "gemini-4-neon"
+GEMINI_MODEL = os.environ.get("AIMS_RULER_GEMINI_MODEL", "gemini-2.5-pro")
+OPENAI_MODEL = os.environ.get("AIMS_RULER_OPENAI_MODEL", "gpt-4.1")
 
 LOCAL_PRESETS = {
     "local-qwen3-vl": {
@@ -55,7 +62,7 @@ REQUIRED_KEYS = (
     "exam_context",
     "region_observations",
     "voluntary_movement_confounds",
-    "differential_considerations",
+    "movement_confounds_and_mimics",
 )
 
 # Fail-closed clinical-media airlock.
@@ -127,6 +134,66 @@ _TEMPLATE_MARKERS = (
 )
 
 
+def _allowed_public_dirs() -> list[Path]:
+    raw = os.environ.get("AIMS_RULER_PUBLIC_DIRS", "")
+    dirs: list[Path] = []
+    for item in raw.split(os.pathsep):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        p = Path(cleaned).expanduser()
+        if not p.is_absolute():
+            continue
+        try:
+            dirs.append(p.resolve(strict=False))
+        except (OSError, RuntimeError):
+            continue
+    return dirs
+
+
+def assert_public_dir_and_attestation(
+    *source_paths: str | os.PathLike[str],
+    attested_public_non_phi: bool = False,
+) -> None:
+    """Layer-1 opt-in gate for cloud VLM egress.
+
+    Storage-location checks cannot inspect video pixels for PHI, so cloud
+    backends require BOTH explicit user attestation (``--attest-public-non-phi``)
+    AND every source clip residing inside an explicitly allowlisted directory
+    in ``AIMS_RULER_PUBLIC_DIRS``.
+    """
+    if not attested_public_non_phi:
+        raise RuntimeError(
+            "Cloud egress blocked: pass --attest-public-non-phi to attest that these "
+            "source clips are public, non-PHI research media. (Path guards cannot inspect "
+            "video pixels for PHI.)"
+        )
+    allowed_dirs = _allowed_public_dirs()
+    if not allowed_dirs:
+        raise RuntimeError(
+            "Cloud egress blocked: AIMS_RULER_PUBLIC_DIRS is empty. Set it to "
+            "os.pathsep-separated absolute directories containing only public, "
+            "non-PHI media before using a cloud VLM backend."
+        )
+    if not source_paths:
+        raise RuntimeError("Cloud egress blocked: source_paths required for allowlist check.")
+    for raw in source_paths:
+        p = Path(os.fspath(raw)).expanduser()
+        abs_p = p if p.is_absolute() else (Path.cwd() / p)
+        try:
+            resolved_p = abs_p.resolve(strict=False)
+        except (OSError, RuntimeError):
+            raise RuntimeError(
+                f"Cloud egress blocked '{raw}': path could not be safely resolved."
+            ) from None
+        if not any(resolved_p == d or resolved_p.is_relative_to(d) for d in allowed_dirs):
+            raise RuntimeError(
+                f"Cloud egress blocked '{raw}': path is outside AIMS_RULER_PUBLIC_DIRS. "
+                "Even boot-volume folders such as ~/Downloads are refused unless explicitly "
+                "allowlisted and attested."
+            )
+
+
 def _get_gemini_api_key() -> str:
     env_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_key:
@@ -185,7 +252,7 @@ def build_observer_prompt(analysis: ClipAnalysis) -> str:
         '    "item_7_trunk_neck": "<specific visual finding with timestamps, or not_visible>"\n'
         "  },\n"
         '  "voluntary_movement_confounds": ["<concrete speech, posture shift, or transition observed>"],\n'
-        '  "differential_considerations": ["<phenomenology-based differentials only>"],\n'
+        '  "movement_confounds_and_mimics": ["<observable movement mimics or confounds only>"],\n'
         '  "summary": "<1-2 sentences describing what visibly moved across the timestamps>"\n'
         "}\n"
         "For any region listed in not_visible_regions, you MUST write \"not_visible\"."
@@ -244,7 +311,11 @@ def _contains_template_placeholders(obj: dict) -> bool:
     reg_obs = obj.get("region_observations")
     if isinstance(reg_obs, dict) and any(_is_placeholder_text(v) for v in reg_obs.values()):
         return True
-    for list_key in ("voluntary_movement_confounds", "differential_considerations"):
+    for list_key in (
+        "voluntary_movement_confounds",
+        "movement_confounds_and_mimics",
+        "differential_considerations",
+    ):
         items = obj.get(list_key)
         if isinstance(items, list) and any(_is_placeholder_text(v) for v in items):
             return True
@@ -252,7 +323,13 @@ def _contains_template_placeholders(obj: dict) -> bool:
 
 
 def assert_cloud_egress_safe(*paths: str | os.PathLike[str]) -> None:
-    """Block cloud VLM egress for untrusted mount devices, /Volumes paths, containers, or URIs."""
+    """Layer-2 storage-location/device guard for cloud VLM egress.
+
+    Blocks untrusted mount devices, /Volumes paths, disk-image containers,
+    playlists, and protocol URIs. This guard checks filesystem provenance only
+    and cannot inspect video pixels for PHI; pair it with
+    ``assert_public_dir_and_attestation()``.
+    """
     if not paths:
         raise RuntimeError("PHI cloud-egress airlock blocked: source_paths required for gemini.")
     trusted_devs = _trusted_egress_devs()
@@ -364,7 +441,16 @@ def _extract_json_object(raw_text: str) -> dict:
         try:
             obj, _ = decoder.raw_decode(text, pos)
             if isinstance(obj, dict) and not _contains_template_placeholders(obj):
-                if all(k in obj for k in REQUIRED_KEYS):
+                has_confounds = (
+                    "movement_confounds_and_mimics" in obj
+                    or "differential_considerations" in obj
+                )
+                core_keys = (
+                    "exam_context",
+                    "region_observations",
+                    "voluntary_movement_confounds",
+                )
+                if has_confounds and all(k in obj for k in core_keys):
                     return obj
                 if fallback is None:
                     fallback = obj
@@ -380,6 +466,11 @@ def _extract_json_object(raw_text: str) -> dict:
 def validate_vlm_output(raw_text: str, analysis: ClipAnalysis) -> dict:
     """Validate VLM JSON and hard-lock Stage-1 ``not_visible`` visibility gates."""
     parsed = _extract_json_object(raw_text)
+    if (
+        "movement_confounds_and_mimics" not in parsed
+        and "differential_considerations" in parsed
+    ):
+        parsed["movement_confounds_and_mimics"] = parsed.pop("differential_considerations")
     for k in REQUIRED_KEYS:
         if k not in parsed:
             raise ValueError(f"VLM output missing required key: {k}")
@@ -389,7 +480,7 @@ def validate_vlm_output(raw_text: str, analysis: ClipAnalysis) -> dict:
         raise ValueError("exam_context must be a non-empty string")
     if not isinstance(parsed["region_observations"], dict):
         raise ValueError("region_observations must be a dict")
-    for list_key in ("voluntary_movement_confounds", "differential_considerations"):
+    for list_key in ("voluntary_movement_confounds", "movement_confounds_and_mimics"):
         if not isinstance(parsed[list_key], list):
             raise ValueError(f"{list_key} must be a list")
 
@@ -434,6 +525,40 @@ def _run_gemini(prompt: str, image_paths: Sequence[str], timeout_s: int = 90) ->
     if not text_parts:
         text_parts = [p.get("text", "") for p in raw_parts]
     return "\n".join(text_parts).strip()
+
+
+def _run_openai(prompt: str, image_paths: Sequence[str], timeout_s: int = 90) -> str:
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY not found in environment.")
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for p in image_paths:
+        b64 = base64.b64encode(Path(p).read_bytes()).decode("ascii")
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+            }
+        )
+    payload: dict = {
+        "model": OPENAI_MODEL,
+        "messages": [{"role": "user", "content": content}],
+        "response_format": {"type": "json_object"},
+    }
+    if not OPENAI_MODEL.startswith(("o1", "o3", "o4", "gpt-5")):
+        payload["temperature"] = 0.1
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    choices = data.get("choices", [])
+    if not choices:
+        raise RuntimeError("OpenAI returned no choices")
+    return str(choices[0].get("message", {}).get("content") or "").strip()
 
 
 def _download_hf_file(repo: str, filename: str, dest: Path) -> Path:
@@ -551,6 +676,8 @@ def run_vlm_observer(
     analysis: ClipAnalysis,
     image_paths: Sequence[str],
     source_paths: Sequence[str] = (),
+    *,
+    attested_public_non_phi: bool = False,
 ) -> dict:
     """Run the selected Stage-2 VLM observer and return validated JSON."""
     image_paths = _normalize_media_paths(image_paths)
@@ -558,16 +685,25 @@ def run_vlm_observer(
         return {"ok": False, "backend": backend, "error": "no burst contact sheets supplied"}
 
     prompt = build_observer_prompt(analysis)
-    if backend == "gemini":
+    if backend in ("gemini", "openai"):
         src_list = _normalize_media_paths(source_paths)
         if not src_list:
             raise RuntimeError(
-                "PHI cloud-egress airlock blocked: gemini requires explicit source_paths provenance."
+                f"PHI cloud-egress airlock blocked: {backend} requires explicit source_paths provenance."
             )
         assert_cloud_egress_safe(*src_list, *image_paths)
-        raw = _run_gemini(prompt, image_paths)
+        assert_public_dir_and_attestation(
+            *src_list,
+            attested_public_non_phi=attested_public_non_phi,
+        )
+        if backend == "gemini":
+            raw = _run_gemini(prompt, image_paths)
+            model_label = GEMINI_MODEL
+        else:
+            raw = _run_openai(prompt, image_paths)
+            model_label = OPENAI_MODEL
         validated = validate_vlm_output(raw, analysis)
-        return {"ok": True, "backend": f"gemini ({GEMINI_MODEL})", "observation": validated}
+        return {"ok": True, "backend": f"{backend} ({model_label})", "observation": validated}
 
     if backend in LOCAL_PRESETS:
         raw = _run_llama_mtmd(backend, prompt, image_paths)

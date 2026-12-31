@@ -3,7 +3,8 @@
 
 Usage:
     python compare_pair.py --baseline pre.mp4 --followup post.mp4
-    python compare_pair.py --baseline pre.mp4 --followup post.mp4 --vlm gemini --json
+    python compare_pair.py --baseline pre.mp4 --followup post.mp4 --vlm gemini --attest-public-non-phi --json
+    python compare_pair.py --baseline pre.mp4 --followup post.mp4 --vlm openai --attest-public-non-phi --json
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ import tempfile
 from pathlib import Path
 
 from aims_ruler.kinematics import analyze_clip_traces, compare_kinematic_profiles
-from aims_ruler.vlm import assert_cloud_egress_safe, run_vlm_observer
+from aims_ruler.vlm import (
+    assert_cloud_egress_safe,
+    assert_public_dir_and_attestation,
+    run_vlm_observer,
+)
 
 
 def main() -> int:
@@ -24,9 +29,14 @@ def main() -> int:
     ap.add_argument("--followup", required=True, help="follow-up video clip path")
     ap.add_argument(
         "--vlm",
-        choices=("none", "gemini", "local-qwen3-vl", "local-qwen4-moe"),
+        choices=("none", "gemini", "openai", "local-qwen3-vl", "local-qwen4-moe"),
         default="none",
         help="optional Stage-2 VLM observer run on baseline and follow-up burst sheets",
+    )
+    ap.add_argument(
+        "--attest-public-non-phi",
+        action="store_true",
+        help="attest that input clips are public, non-PHI research media (required for cloud VLMs)",
     )
     ap.add_argument(
         "--min-shared-regions",
@@ -38,9 +48,14 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="emit JSON output")
     args = ap.parse_args()
 
-    if args.vlm == "gemini":
+    if args.vlm in ("gemini", "openai"):
         try:
             assert_cloud_egress_safe(args.baseline, args.followup)
+            assert_public_dir_and_attestation(
+                args.baseline,
+                args.followup,
+                attested_public_non_phi=args.attest_public_non_phi,
+            )
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -81,7 +96,11 @@ def main() -> int:
                     for i, w in enumerate(b_res.peak_windows[:1])
                 ]
                 payload["baseline_vlm"] = run_vlm_observer(
-                    args.vlm, b_res, b_sheets, source_paths=(args.baseline,)
+                    args.vlm,
+                    b_res,
+                    b_sheets,
+                    source_paths=(args.baseline,),
+                    attested_public_non_phi=args.attest_public_non_phi,
                 )
             else:
                 payload["baseline_vlm"] = {
@@ -98,7 +117,11 @@ def main() -> int:
                     for i, w in enumerate(f_res.peak_windows[:1])
                 ]
                 payload["followup_vlm"] = run_vlm_observer(
-                    args.vlm, f_res, f_sheets, source_paths=(args.followup,)
+                    args.vlm,
+                    f_res,
+                    f_sheets,
+                    source_paths=(args.followup,),
+                    attested_public_non_phi=args.attest_public_non_phi,
                 )
             else:
                 payload["followup_vlm"] = {

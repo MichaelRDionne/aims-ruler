@@ -825,3 +825,134 @@ def test_vlm_validator_strips_markdown_fences():
     assert out["region_observations"]["item_3_jaw"] == "lateral jaw shift"
     with pytest.raises(ValueError):
         validate_vlm_output("not json at all", clip)
+
+
+def test_public_dir_allowlist_and_attestation_blocks_unapproved_trusted_dir(tmp_path, monkeypatch):
+    from aims_ruler import vlm
+
+    regs = _empty_regions(300)
+    regs["item_2_lips_perioral"] = np.zeros(300)
+    clip = analyze_clip_traces(regs, fps=30.0)
+    unapproved = tmp_path / "Downloads"
+    unapproved.mkdir()
+    clip_file = unapproved / "clip.mp4"
+    clip_file.write_bytes(b"")
+    sheet = tmp_path / "sheet.jpg"
+    sheet.write_bytes(b"jpg")
+
+    monkeypatch.delenv("AIMS_RULER_PUBLIC_DIRS", raising=False)
+    with pytest.raises(RuntimeError, match="--attest-public-non-phi"):
+        vlm.run_vlm_observer("gemini", clip, [str(sheet)], source_paths=(str(clip_file),))
+
+    with pytest.raises(RuntimeError, match="AIMS_RULER_PUBLIC_DIRS is empty"):
+        vlm.run_vlm_observer(
+            "gemini",
+            clip,
+            [str(sheet)],
+            source_paths=(str(clip_file),),
+            attested_public_non_phi=True,
+        )
+
+    approved = tmp_path / "public_clips"
+    approved.mkdir()
+    monkeypatch.setenv("AIMS_RULER_PUBLIC_DIRS", str(approved))
+    with pytest.raises(RuntimeError, match="outside AIMS_RULER_PUBLIC_DIRS"):
+        vlm.run_vlm_observer(
+            "gemini",
+            clip,
+            [str(sheet)],
+            source_paths=(str(clip_file),),
+            attested_public_non_phi=True,
+        )
+
+
+def test_openai_vlm_auth_payload_and_egress(tmp_path, monkeypatch):
+    from aims_ruler import vlm
+
+    approved = tmp_path / "public_clips"
+    approved.mkdir()
+    clip_file = approved / "clip.mp4"
+    clip_file.write_bytes(b"")
+    sheet = approved / "sheet.jpg"
+    sheet.write_bytes(b"jpg")
+    monkeypatch.setenv("AIMS_RULER_PUBLIC_DIRS", str(approved))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-synthetic")
+    monkeypatch.setattr(vlm, "OPENAI_MODEL", "gpt-4.1")
+
+    regs = _empty_regions(300)
+    regs["item_2_lips_perioral"] = _aperiodic_bursts(300, 30.0, seed=11)
+    clip = analyze_clip_traces(regs, fps=30.0)
+
+    captured = {}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            body = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "exam_context": "rest",
+                                    "region_observations": {"item_2_lips_perioral": "brief pucker"},
+                                    "voluntary_movement_confounds": ["none"],
+                                    "movement_confounds_and_mimics": ["habitual pursing"],
+                                    "summary": "Brief lip pursing observed.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            return json.dumps(body).encode("utf-8")
+
+    def fake_urlopen(req, timeout):
+        captured["url"] = req.full_url
+        captured["auth"] = req.get_header("Authorization")
+        captured["payload"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    monkeypatch.setattr(vlm.urllib.request, "urlopen", fake_urlopen)
+    out = vlm.run_vlm_observer(
+        "openai",
+        clip,
+        [str(sheet)],
+        source_paths=(str(clip_file),),
+        attested_public_non_phi=True,
+    )
+    assert out["ok"] is True
+    assert out["backend"] == "openai (gpt-4.1)"
+    assert captured["url"] == "https://api.openai.com/v1/chat/completions"
+    assert captured["auth"] == "Bearer sk-test-synthetic"
+    assert captured["payload"]["response_format"] == {"type": "json_object"}
+    assert captured["payload"]["temperature"] == 0.1
+    assert out["observation"]["movement_confounds_and_mimics"] == ["habitual pursing"]
+
+    # Reasoning models omit temperature.
+    monkeypatch.setattr(vlm, "OPENAI_MODEL", "o4-mini")
+    vlm._run_openai("hello", [str(sheet)])
+    assert "temperature" not in captured["payload"]
+
+
+def test_movement_confounds_and_mimics_normalizes_legacy_key():
+    regs = _empty_regions(300)
+    regs["item_2_lips_perioral"] = _aperiodic_bursts(300, 30.0, seed=12)
+    clip = analyze_clip_traces(regs, fps=30.0)
+    legacy = json.dumps(
+        {
+            "exam_context": "rest",
+            "region_observations": {"item_2_lips_perioral": "brief burst"},
+            "voluntary_movement_confounds": ["speech"],
+            "differential_considerations": ["legacy mimic entry"],
+            "summary": "Brief burst observed.",
+        }
+    )
+    out = validate_vlm_output(legacy, clip)
+    assert out["movement_confounds_and_mimics"] == ["legacy mimic entry"]
+    assert "differential_considerations" not in out
